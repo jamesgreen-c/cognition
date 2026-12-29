@@ -1,169 +1,246 @@
+"""Deploy kernel/seed/task sweeps with one worker per selected device."""
+
 import argparse
-import pickle
+import itertools
+import json
+import os
+import queue
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from experiments.deepmind.utils import experiment_name
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--kernel", choices=("ramp", "rpssm"), default="ramp")
-parser.add_argument("--domain", type=str, default="cheetah")
-parser.add_argument("--task", type=str, default="run")
-parser.add_argument("--action-repeat", type=int, default=4)
-parser.add_argument("--actor-history", type=int, default=8)
-parser.add_argument("--N", type=int, default=1)
-parser.add_argument("--D", type=int, default=32)
-parser.add_argument("--T", type=int, default=8)
-parser.add_argument("--pixels", type=int, default=64)
-parser.add_argument("--rgb", action="store_true")
-parser.add_argument("--gamma", type=float, default=0.99)
-parser.add_argument("--pretrain-iter", type=int, default=50000)
-parser.add_argument("--model-batch-size", type=int, default=32)
-parser.add_argument("--sac-batch-size", type=int, default=256)
-parser.add_argument("--capacity", type=int, default=100000)
-parser.add_argument("--initial-collection", type=int, default=10000)
-parser.add_argument("--eval-episodes", type=int, default=10)
-parser.add_argument("--seed", type=int, default=1234)
-parser.add_argument("--max-iter", type=int, default=500000)
-parser.add_argument("--verbose-warp", action="store_true")
-parser.add_argument("--debug", action="store_true")
-parser.add_argument("--platform", choices=("cpu", "cuda"), default="cuda")
-parser.add_argument("--dry-run", action="store_true")
-args = parser.parse_args()
-
-
-EXPERIMENT_NAME = experiment_name(args)
-DIRPATH = Path("results") / EXPERIMENT_NAME
-
-
-def evaluation_targets(max_iter: int) -> list[int]:
-    """Evaluate once at 2,500, then at each 10,000-step checkpoint."""
-    if max_iter < 2500:
-        raise ValueError("max_iter must be at least 2500.")
-    targets = [2500]
-    targets.extend(range(10000, max_iter + 1, 10000))
-    if targets[-1] != max_iter:
-        targets.append(max_iter)
-    return targets
-
-
-def checkpoint_iteration() -> int:
-    """Return the number of completed updates, or zero if no run exists."""
-    params_path = DIRPATH / "params.pkl"
-    loss_path = DIRPATH / "loss.pkl"
-    if not params_path.exists() and not loss_path.exists():
-        return 0
-    if not params_path.is_file() or not loss_path.is_file():
-        raise FileNotFoundError(f"Incomplete checkpoint in {DIRPATH}.")
-
-    with loss_path.open("rb") as f:
-        losses = pickle.load(f)
-    completed = len(losses["model"])
-    if any(len(losses[name]) != completed for name in ("critic", "actor", "alpha")):
-        raise ValueError(f"Inconsistent training history lengths in {DIRPATH}.")
-    return completed
-
-
-def evaluation_exists(num_iter: int) -> bool:
-    return (DIRPATH / f"evaluation,num-iter={num_iter}" / "evaluation.pkl").is_file()
-
-
-def common_arguments() -> list[str]:
-    command = [
-        "--kernel", args.kernel,
-        "--domain", args.domain,
-        "--task", args.task,
-        "--action-repeat", str(args.action_repeat),
-        "--actor-history", str(args.actor_history),
-        "--N", str(args.N),
-        "--D", str(args.D),
-        "--T", str(args.T),
-        "--pixels", str(args.pixels),
-        "--gamma", str(args.gamma),
-        "--pretrain-iter", str(args.pretrain_iter),
-        "--model-batch-size", str(args.model_batch_size),
-        "--sac-batch-size", str(args.sac_batch_size),
-        "--capacity", str(args.capacity),
-        "--initial-collection", str(args.initial_collection),
-        "--seed", str(args.seed),
-        "--platform", args.platform,
-    ]
-    if args.rgb:
-        command.append("--rgb")
-    if args.verbose_warp:
-        command.append("--verbose-warp")
-    return command
-
-
-def run(command: list[str]) -> None:
-    print("\nExecuting:", " ".join(shlex.quote(part) for part in command))
-    if not args.dry_run:
-        subprocess.run(command, check=True)
-
-
-def train(num_iter: int, *, continue_run: bool) -> None:
-    command = [
-        sys.executable,
-        str(Path(__file__).with_name("experiment.py")),
-        *common_arguments(),
-        "--num-iter", str(num_iter),
-    ]
-    if continue_run:
-        command.append("--continue")
-    if args.debug:
-        command.append("--debug")
-    run(command)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        '--kernels',
+        nargs='+',
+        choices=('rpssm', 'ramp', 'ramp-lstm', 'svae', 'slac'),
+        default=['rpssm', 'ramp', 'ramp-lstm', 'svae'],
+    )
+    parser.add_argument('--tasks', nargs='+', default=['cheetah:run'])
+    parser.add_argument('--seeds', type=int, nargs='+', default=[1234, 1235, 1236])
+    parser.add_argument('--gpus', nargs='+', default=['0'])
+    parser.add_argument('--workers', type=int)
+    parser.add_argument('--platform', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument(
+        '--backend', choices=('dm-control', 'mjx', 'synthetic'), default='dm-control'
+    )
+    parser.add_argument('--D', type=int, default=32)
+    parser.add_argument('--D2', type=int, default=256)
+    parser.add_argument('--N', type=int, default=1)
+    parser.add_argument('--T', type=int, default=8)
+    parser.add_argument('--actor-history', type=int, default=8)
+    parser.add_argument('--actor-state', choices=('observation', 'latent'), default='observation')
+    parser.add_argument('--latent-history', type=int)
+    parser.add_argument(
+        '--critic-memory',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Enable forward LSTM memory for RAMP-LSTM jobs only.',
+    )
+    parser.add_argument(
+        '--reward-memory',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Enable forward RAMP-LSTM memory for reward prediction in RAMP-LSTM jobs only.',
+    )
+    parser.add_argument('--latent-mode', choices=('mean', 'independent', 'conditioned', 'sample'))
+    parser.add_argument('--conditioning-variance', type=float, default=0.05)
+    parser.add_argument('--initial-collection', type=int)
+    parser.add_argument('--pretrain-iter', type=int, default=50000)
+    parser.add_argument('--num-iter', type=int)
+    parser.add_argument('--decoder-variance', type=float)
+    parser.add_argument('--checkpoint-interval', type=int, default=10000)
+    parser.add_argument('--eval-episodes', type=int, default=10)
+    parser.add_argument('--model-batch-size', type=int, default=32)
+    parser.add_argument('--sac-batch-size', type=int, default=256)
+    parser.add_argument('--capacity', type=int, default=100000)
+    parser.add_argument('--action-repeat', type=int)
+    parser.add_argument('--episode-length', type=int, default=1000)
+    parser.add_argument('--pixels', type=int, default=64)
+    parser.add_argument('--rgb', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--model-lr', type=float)
+    parser.add_argument(
+        '--model-grad-clip',
+        type=float,
+        help='Optional common model gradient norm limit (default: disabled)',
+    )
+    parser.add_argument('--sac-lr', type=float, default=3e-4)
+    parser.add_argument('--reward-weight', type=float)
+    parser.add_argument(
+        '--calculate-loss-ratio', action=argparse.BooleanOptionalAction, default=False
+    )
+    parser.add_argument('--loss-ratio-file', type=Path)
+    parser.add_argument('--loss-ratio-batches', type=int, default=16)
+    parser.add_argument('--constant-cov', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        '--message-network',
+        choices=('tanh', 'mlp', 'residual'),
+        help='Defaults to residual for RAMP/RAMP-LSTM.',
+    )
+    parser.add_argument('--hidden-dims', type=int, nargs='+', default=[256, 256])
+    parser.add_argument('--message-dims', type=int, nargs='+', default=[256, 256, 256, 256])
+    parser.add_argument('--lstm-hidden', type=int, default=256)
+    parser.add_argument('--base-depth', type=int, default=32)
+    parser.add_argument('--output', type=Path, default=Path('results'))
+    parser.add_argument('--continue', dest='continue_run', action='store_true')
+    parser.add_argument('--debug', action='store_true')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+    if args.critic_memory and 'ramp-lstm' not in args.kernels:
+        parser.error('--critic-memory requires ramp-lstm among the kernels.')
+    if args.reward_memory and 'ramp-lstm' not in args.kernels:
+        parser.error('--reward-memory requires ramp-lstm among the kernels.')
+    if args.reward_memory and not (args.calculate_loss_ratio or args.loss_ratio_file is not None):
+        if args.reward_weight is None or not (0 < args.reward_weight < float('inf')):
+            parser.error(
+                '--reward-memory requires positive --reward-weight or loss-ratio calibration.'
+            )
+    if args.workers is not None and args.workers < 1:
+        parser.error('workers must be positive.')
+    if any(len(task.split(':')) != 2 for task in args.tasks):
+        parser.error('Specify tasks as domain:task, such as cheetah:run.')
+    if args.workers is None:
+        args.workers = len(args.gpus) if args.platform == 'cuda' else 1
+    if args.loss_ratio_file is not None:
+        args.loss_ratio_file = args.loss_ratio_file.resolve()
+        if 'slac' in args.kernels:
+            parser.error('Run SLAC separately to calculate the reference ratio.')
+    if args.loss_ratio_batches < 1:
+        parser.error('loss-ratio-batches must be positive.')
+    return args
 
 
-def evaluate() -> None:
-    command = [
-        sys.executable,
-        str(Path(__file__).with_name("evaluate.py")),
-        *common_arguments(),
-        "--eval-episodes", str(args.eval_episodes),
-    ]
-    run(command)
+def commands(args):
+    root = Path(__file__).resolve().parents[2]
+    options = (
+        'checkpoint_interval',
+        'eval_episodes',
+        'decoder_variance',
+        'backend',
+        'platform',
+        'D',
+        'D2',
+        'N',
+        'T',
+        'actor_history',
+        'actor_state',
+        'latent_history',
+        'latent_mode',
+        'conditioning_variance',
+        'initial_collection',
+        'pretrain_iter',
+        'num_iter',
+        'model_batch_size',
+        'sac_batch_size',
+        'capacity',
+        'action_repeat',
+        'episode_length',
+        'pixels',
+        'model_lr',
+        'model_grad_clip',
+        'sac_lr',
+        'reward_weight',
+        'message_network',
+        'lstm_hidden',
+        'base_depth',
+        'loss_ratio_file',
+        'loss_ratio_batches',
+    )
+    jobs = []
+    for kernel, task, seed in itertools.product(args.kernels, args.tasks, args.seeds):
+        domain, task_name = task.split(':')
+        command = [
+            sys.executable,
+            '-u',
+            '-m',
+            'experiments.deepmind.experiment',
+            '--kernel',
+            kernel,
+            '--domain',
+            domain,
+            '--task',
+            task_name,
+            '--seed',
+            str(seed),
+            '--output',
+            str(args.output.resolve()),
+        ]
+        if args.workers > 1:
+            command.append("--no-pbar")
+        for name in options:
+            value = getattr(args, name)
+            if name == 'message_network' and value is None:
+                value = 'residual' if kernel in ('ramp', 'ramp-lstm') else 'tanh'
+            if value is not None:
+                command.extend(('--' + name.replace('_', '-'), str(value)))
+        for name in ('hidden_dims', 'message_dims'):
+            command.append('--' + name.replace('_', '-'))
+            command.extend(map(str, getattr(args, name)))
+        command.append('--rgb' if args.rgb else '--no-rgb')
+        command.append('--constant-cov' if args.constant_cov else '--no-constant-cov')
+        if args.critic_memory and kernel == 'ramp-lstm':
+            command.append('--critic-memory')
+        if args.reward_memory and kernel == 'ramp-lstm':
+            command.append('--reward-memory')
+        if args.calculate_loss_ratio:
+            command.append('--calculate-loss-ratio')
+        if args.continue_run:
+            command.append('--continue')
+        if args.debug:
+            command.append('--debug')
+        jobs.append((f'{domain}_{task_name},{kernel},seed={seed}', command))
+    return root, jobs
 
 
-def main() -> None:
-    targets = evaluation_targets(args.max_iter)
-    print(f"Experiment: {EXPERIMENT_NAME}")
-    print(f"Evaluation checkpoints: {targets}")
+def main(argv=None):
+    args = parse_args(argv)
+    root, jobs = commands(args)
+    if args.dry_run:
+        for name, command in jobs:
+            print(shlex.join(command))
+        return
+    log_dir = args.output.resolve() / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / 'sweep.json').write_text(json.dumps(jobs, indent=2))
+    pending = queue.Queue()
+    for job in jobs:
+        pending.put(job)
+    workers = args.workers
 
-    completed = checkpoint_iteration()
-    if completed > args.max_iter:
-        raise ValueError(
-            f"Checkpoint already contains {completed} iterations, beyond "
-            f"max_iter={args.max_iter}."
-        )
+    def worker(index):
+        failures = []
+        env = os.environ.copy()
+        if args.platform == 'cuda':
+            env['CUDA_VISIBLE_DEVICES'] = args.gpus[index % len(args.gpus)]
+        while True:
+            try:
+                name, command = pending.get_nowait()
+            except queue.Empty:
+                return failures
 
-    for target in targets:
-        if completed < target:
-            increment = target - completed
-            train(increment, continue_run=completed > 0)
-            if args.dry_run:
-                completed = target
+            print(f'Starting {name}', flush=True)
+            if workers == 1:
+                result = subprocess.run(command, cwd=root, env=env)
             else:
-                completed = checkpoint_iteration()
-                if completed != target:
-                    raise RuntimeError(
-                        f"Expected checkpoint at iteration {target}, got {completed}."
+                with (log_dir / f'{name}.log').open('w') as log:
+                    result = subprocess.run(
+                        command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT
                     )
 
-        if completed == target:
-            if evaluation_exists(target):
-                print(f"Skipping existing evaluation at iteration {target}.")
-            else:
-                evaluate()
-        elif not evaluation_exists(target):
-            raise FileNotFoundError(
-                f"Checkpoint is already at iteration {completed}, but evaluation "
-                f"data for iteration {target} is missing. The historical parameters "
-                "are no longer available to reconstruct that evaluation."
-            )
+            if result.returncode:
+                failures.append(name)
+            print(f'Finished {name}: exit {result.returncode}', flush=True)
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(worker, range(workers)))
+    failures = [name for result in results for name in result]
+    if failures:
+        raise RuntimeError(f'Failed experiments: {failures}. See {log_dir}.')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

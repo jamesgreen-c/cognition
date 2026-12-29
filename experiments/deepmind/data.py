@@ -1,235 +1,192 @@
+"""Original DeepMind Control Suite tasks with SLAC action repetition."""
+
+import copy
+from typing import NamedTuple
+
+import jax
 import jax.numpy as jnp
-import mujoco
-
-from mujoco import mjx
-from mujoco_playground import dm_control_suite as suite
-
-from rp_slac.environment import MuJoCoSimulationEnvironment
+import jax.random as jr
+import numpy as np
 
 
-_ENV_NAMES = {
-    ("acrobot", "swingup"): "AcrobotSwingup",
-    ("ball_in_cup", "catch"): "BallInCup",
-    ("cartpole", "balance"): "CartpoleBalance",
-    ("cartpole", "balance_sparse"): "CartpoleBalanceSparse",
-    ("cartpole", "swingup"): "CartpoleSwingup",
-    ("cartpole", "swingup_sparse"): "CartpoleSwingupSparse",
-    ("cheetah", "run"): "CheetahRun",
-    ("finger", "spin"): "FingerSpin",
-    ("finger", "turn_easy"): "FingerTurnEasy",
-    ("finger", "turn_hard"): "FingerTurnHard",
-    ("fish", "swim"): "FishSwim",
-    ("hopper", "hop"): "HopperHop",
-    ("hopper", "stand"): "HopperStand",
-    ("humanoid", "stand"): "HumanoidStand",
-    ("humanoid", "walk"): "HumanoidWalk",
-    ("humanoid", "run"): "HumanoidRun",
-    ("pendulum", "swingup"): "PendulumSwingup",
-    ("point_mass", "easy"): "PointMass",
-    ("reacher", "easy"): "ReacherEasy",
-    ("reacher", "hard"): "ReacherHard",
-    ("swimmer", "swimmer6"): "SwimmerSwimmer6",
-    ("walker", "run"): "WalkerRun",
-    ("walker", "stand"): "WalkerStand",
-    ("walker", "walk"): "WalkerWalk",
-}
+class DmControlCarry(NamedTuple):
+    frames: np.ndarray
+    actions: np.ndarray
+    episode_steps: np.ndarray
 
 
-_DEFAULT_CAMERAS = {
-    "AcrobotSwingup": "fixed",
-    "BallInCup": "cam0",
-    "CartpoleBalance": "fixed",
-    "CartpoleBalanceSparse": "fixed",
-    "CartpoleSwingup": "fixed",
-    "CartpoleSwingupSparse": "fixed",
-    "CheetahRun": "side",
-    "FingerSpin": "cam0",
-    "FingerTurnEasy": "cam0",
-    "FingerTurnHard": "cam0",
-    "FishSwim": "fixed_top",
-    "HopperHop": "cam0",
-    "HopperStand": "cam0",
-    "HumanoidStand": "side",
-    "HumanoidWalk": "side",
-    "HumanoidRun": "side",
-    "PendulumSwingup": "fixed",
-    "PointMass": "cam0",
-    "ReacherEasy": "fixed",
-    "ReacherHard": "fixed",
-    "SwimmerSwimmer6": "tracking1",
-    "WalkerRun": "side",
-    "WalkerStand": "side",
-    "WalkerWalk": "side",
-}
-
-
-class DmControlEnvironment(MuJoCoSimulationEnvironment):
+class DmControlEnvironment:
+    jax_compatible = False
 
     def __init__(
             self,
-            domain_name: str,
-            task_name: str,
-            num_buffers: int,
-            actor_history: int,
-            action_repeat: int = 1,
-            episode_length: int = 1000,
-            width: int = 64,
-            height: int = 64,
-            rgb: bool = False,
-            camera_id: int | str | None = None,
+            domain_name,
+            task_name,
+            num_buffers=1,
+            actor_history=8,
+            action_repeat=4,
+            episode_length=1000,
+            width=64,
+            height=64,
+            rgb=True,
+            camera_id=0,
+            seed=1234,
         ):
-        key = (domain_name, task_name)
+        from dm_control import suite
 
-        if key not in _ENV_NAMES:
-            raise ValueError(f"Unsupported DM Control environment: {key}.")
-
-        self.domain_name = domain_name
-        self.task_name = task_name
-        self.env_name = _ENV_NAMES[key]
-        self.width = width
-        self.height = height
+        if min(num_buffers, actor_history, action_repeat, episode_length, width, height) < 1:
+            raise ValueError('Environment sizes and repetition counts must be positive.')
+        self.num_buffers = num_buffers
+        self.actor_history = actor_history
+        self.action_repeat = action_repeat
+        self.episode_length = episode_length
+        self.width, self.height = width, height
         self.rgb = rgb
-        self.camera = _DEFAULT_CAMERAS[self.env_name] if camera_id is None else camera_id
-
-        super().__init__(
-            num_buffers=num_buffers, 
-            action_repeat=action_repeat, 
-            actor_history=actor_history, 
-            episode_length=episode_length
-        )
-
-        ctrl_range = self.env.mj_model.actuator_ctrlrange
-        self.action_lower = jnp.asarray(ctrl_range[:, 0])
-        self.action_upper = jnp.asarray(ctrl_range[:, 1])
-
-    def _make_env(self):
-        config = suite.get_default_config(self.env_name)
-
-        config.vision = False
-        config.impl = "warp"
-        config.action_repeat = 1
-
-        return suite.load(self.env_name, config=config)
-        
-    def _setup_observation(self):
-
-        if isinstance(self.camera, str):
-            camera_id = mujoco.mj_name2id(self.env.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, self.camera)
-        else:
-            camera_id = int(self.camera)
-
-        if camera_id < 0 or camera_id >= self.env.mj_model.ncam:
-            available = [
-                mujoco.mj_id2name(self.env.mj_model, mujoco.mjtObj.mjOBJ_CAMERA, idx)
-                for idx in range(self.env.mj_model.ncam)
-            ]
-            raise ValueError(
-                f"Camera '{self.camera}' was not found for {self.env_name}. Available cameras: {available}.")
-
         self.camera_id = camera_id
+        self.environments = [
+            suite.load(
+                domain_name, task_name, task_kwargs={'random': seed + n, 'time_limit': float('inf')}
+            )
+            for n in range(num_buffers)
+        ]
+        spec = self.environments[0].action_spec()
+        self.action_lower = jnp.asarray(spec.minimum, dtype=jnp.float32)
+        self.action_upper = jnp.asarray(spec.maximum, dtype=jnp.float32)
 
-        # enable only the selected camera
-        render_rgb = [False] * self.env.mj_model.ncam
-        render_rgb[self.camera_id] = True
+    def _observe(self, env):
+        pixels = env.physics.render(self.height, self.width, camera_id=self.camera_id)
+        if not self.rgb:
+            pixels = np.rint(pixels @ np.array([0.2989, 0.5870, 0.1140])).astype(np.uint8)[
+                ..., None
+            ]
+        return pixels
 
-        self.render_context = mjx.create_render_context(
-            mjm=self.env.mj_model,
-            nworld=self.num_buffers,
-            cam_res=(self.width, self.height),
-            use_textures=True,
-            use_shadows=True,
-            render_rgb=render_rgb,
-            render_depth=[False] * self.env.mj_model.ncam,
-            enabled_geom_groups=[0, 1, 2],
+    def initial_carry(self, key, num_samples):
+        if num_samples != self.num_buffers:
+            raise ValueError('Environment batch size is fixed at construction.')
+        for env in self.environments:
+            env.reset()
+        observations = np.stack([self._observe(env) for env in self.environments])
+        return DmControlCarry(
+            np.repeat(observations[:, None], self.actor_history, axis=1),
+            np.zeros((num_samples, self.actor_history - 1, self.action_lower.size), np.float32),
+            np.zeros(num_samples, np.int32),
         )
 
-        # keep render_context alive and pass only its lightweight pytree handle through compiled computations.
-        self.render_context_pytree = self.render_context.pytree()
+    def collect_transition(self, key, carry, actions):
+        actions = np.asarray(actions)
+        final, current, rewards, discounts, ends = [], [], [], [], []
+        steps = carry.episode_steps.copy()
+        for n, (env, action) in enumerate(zip(self.environments, actions)):
+            reward, discount = 0.0, 1.0
+            terminal = False
+            for _ in range(self.action_repeat):
+                time_step = env.step(action)
+                reward += discount * float(time_step.reward or 0.0)
+                discount *= float(time_step.discount)
+                steps[n] += 1
+                if time_step.last():
+                    terminal = True
+                    break
+                if steps[n] >= self.episode_length:
+                    break
+            final.append(self._observe(env))
+            end = terminal or steps[n] >= self.episode_length
+            if end:
+                env.reset()
+                current.append(self._observe(env))
+                steps[n] = 0
+            else:
+                current.append(final[-1])
+            rewards.append(reward)
+            discounts.append(discount)
+            ends.append(end)
+        final, current, ends = np.stack(final), np.stack(current), np.asarray(ends)
+        frames = np.concatenate((carry.frames[:, 1:], current[:, None]), axis=1)
+        reset_frames = np.repeat(current[:, None], self.actor_history, axis=1)
+        frames = np.where(ends[:, None, None, None, None], reset_frames, frames)
+        if self.actor_history > 1:
+            history = np.concatenate((carry.actions[:, 1:], actions[:, None]), axis=1)
+            history[ends] = 0.0
+        else:
+            history = carry.actions
+        return (
+            DmControlCarry(frames, history, steps),
+            final,
+            np.asarray(rewards, np.float32),
+            np.asarray(discounts, np.float32),
+            ends,
+        )
 
-    def _observe(self, state):
-        data = mjx.refit_bvh(self.env.mjx_model, state.data, self.render_context_pytree)
-        packed_rgb, _, data = mjx.render(self.env.mjx_model, data, self.render_context_pytree)
-        observation = mjx.get_rgb(self.render_context_pytree, self.camera_id, packed_rgb)
-        observation = observation[..., :3].astype(jnp.float32)      # MJX is already returning images in [0,1] so no need to divide / 255.0 
+    def collect_step(self, key, carry, actions):
+        carry, obs, reward, discount, ends = self.collect_transition(key, carry, actions)
+        return carry, obs, reward, 1.0 - ends.astype(np.float32)
 
-        if not self.rgb:
-            weights = jnp.asarray([0.2989, 0.5870, 0.1140])
-            observation = jnp.sum(observation * weights, axis=-1, keepdims=True)
+    def random_action(self, key, observation):
+        noise = jr.normal(key, self.action_lower.shape)
+        raw = 2.0 * noise
+        scale = (self.action_upper - self.action_lower) / 2
+        action = self.action_lower + scale * (1 + jnp.tanh(raw))
+        log_det = 2 * (jnp.log(2.0) - raw - jax.nn.softplus(-2 * raw))
+        logp = -0.5 * (noise**2 + jnp.log(8 * jnp.pi)) - jnp.log(scale) - log_det
+        return action, logp.sum()
 
-        state = state.replace(data=data) # , obs=observation)
-        return state, observation
+    @staticmethod
+    def current_observation(carry):
+        return carry.frames[:, -1]
 
-    def _action_bounds(self):
-        return self.action_lower, self.action_upper
+    @staticmethod
+    def actor_history_data(carry):
+        return carry.frames, carry.actions
 
+    @staticmethod
+    def preprocess_observation(observations):
+        observations = jnp.asarray(observations)
+        if observations.dtype == jnp.uint8:
+            return observations.astype(jnp.float32) / 255.0
+        return observations.astype(jnp.float32)
 
-if __name__ == "__main__":
-    from pathlib import Path
+    def state_dict(self):
+        """Save physics, task RNG, task state and mutable model arrays."""
+        import mujoco
 
-    import jax
-    import numpy as np
-    from PIL import Image
+        signature = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+        states = []
+        for env in self.environments:
+            model_arrays = {}
+            for name in dir(env.physics.model):
+                if name.startswith('_'):
+                    continue
+                value = getattr(env.physics.model, name)
+                if isinstance(value, np.ndarray) and value.flags.writeable:
+                    model_arrays[name] = value.copy()
+            states.append(
+                {
+                    'physics': env.physics.get_state(signature).copy(),
+                    'signature': signature,
+                    'model': model_arrays,
+                    'task': copy.deepcopy(vars(env.task)),
+                    'step_count': env._step_count,
+                    'reset_next_step': env._reset_next_step,
+                }
+            )
+        return states
 
-    env = DmControlEnvironment(
-        domain_name="cheetah",
-        task_name="run",
-        num_buffers=32,
-        actor_history=1,
-        width=64,
-        height=64,
-    )
+    def load_state_dict(self, states):
+        if len(states) != len(self.environments):
+            raise ValueError('Checkpoint environment batch differs from this run.')
+        for env, state in zip(self.environments, states):
+            env.task.__dict__.update(copy.deepcopy(state['task']))
+            for name, value in state['model'].items():
+                getattr(env.physics.model, name)[:] = value
+            with env.physics.reset_context():
+                env.physics.set_state(state['physics'], state.get('signature'))
+            # Forward dynamics during reset can modify solver warm-start values.
+            if 'signature' in state:
+                env.physics.set_state(state['physics'], state['signature'])
+            env._step_count = state['step_count']
+            env._reset_next_step = state['reset_next_step']
 
-    carry = jax.jit(lambda key: env.initial_carry(key, 32))(jax.random.key(0))
-    observation = np.asarray(env.current_observation(carry))
-
-    print(observation.shape, observation.dtype)
-    print(observation.min(), observation.max())
-
-    # Accept (batch, height, width, channels) or (batch, history, height, width, channels).
-    if observation.ndim == 4:
-        observation = observation[:, None]
-    if observation.ndim != 5 or observation.shape[-1] not in (1, 3):
-        raise ValueError(f"Unexpected observation shape: {observation.shape}")
-
-    output_dir = Path("images")
-    output_dir.mkdir(exist_ok=True)
-
-    images = []
-    for buffer_idx, history in enumerate(observation):
-        for history_idx, frame in enumerate(history):
-            pixels = np.uint8(np.round(np.clip(frame, 0.0, 1.0) * 255))
-            if pixels.shape[-1] == 1:
-                pixels = pixels[..., 0]
-
-            image = Image.fromarray(pixels)
-            image.save(output_dir / f"buffer_{buffer_idx:02d}_history_{history_idx:02d}.png")
-            images.append(image.convert("RGB"))
-
-    columns = 8
-    rows = (len(images) + columns - 1) // columns
-    sheet = Image.new("RGB", (columns * env.width, rows * env.height))
-    for idx, image in enumerate(images):
-        sheet.paste(image, ((idx % columns) * env.width, (idx // columns) * env.height))
-
-    sheet.save(output_dir / "contact_sheet.png")
-    print(f"Saved {len(images)} images and a contact sheet to {output_dir.resolve()}")
-
-# if __name__ == "__main__":
-#     import jax
-
-#     env = DmControlEnvironment(
-#         domain_name="cheetah",
-#         task_name="run",
-#         num_buffers=32,
-#         actor_history=1,
-#         width=64,
-#         height=64,
-#     )
-
-#     carry = jax.jit(lambda key: env.initial_carry(key, 32))(jax.random.key(0))
-#     observation = env.current_observation(carry)
-
-#     print(observation.shape)
-#     print(observation.dtype)
-#     print(observation.min(), observation.max())
-
+    def close(self):
+        for env in self.environments:
+            env.close()
