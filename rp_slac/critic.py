@@ -1,14 +1,4 @@
-"""
-
-Actor job:
-
-1. Take latents from RPSSM output and produce a value: 
-    - apply NN to posterior mean
-    - posterior means will be shaped (N, D) so this needs 
-        to be distributed over observations N using a single network
-    - actions need to be mapped to scalar values
-2. Initialise the network according to its input (RPSSM posterior means)
-"""
+"""Twin soft Q-functions on causal state features and actions."""
 
 import jax
 import jax.numpy as jnp
@@ -37,8 +27,7 @@ class CriticNetwork(nn.Module):
 
 
 class Critic:
-
-    def __init__(self,  network: CriticNetwork):
+    def __init__(self, network: CriticNetwork):
         self.network = network
 
     def init(self, key: Array, latent: Array, action: Array):
@@ -47,7 +36,7 @@ class Critic:
         ----------
         key:     PRNGKey
         latent:  (D) Example latent state
-        action:  (K) Example action vector 
+        action:  (K) Example action vector
         """
         key_1, key_2 = jr.split(key)
         data = jnp.concatenate((latent, action), axis=-1)
@@ -62,7 +51,7 @@ class Critic:
             "target": {"one": params_1, "two": params_2},
         }
         return params
-    
+
     def apply(self, params, latent: Array, action: Array, mode: str):
         """
         Parameters
@@ -71,8 +60,8 @@ class Critic:
         latent:  (N, D) sample latent from the LGSSM posterior
         action:  (N, K) the action taken at this state
         mode:    The mode to use. If
-                     - target:  
-                     - latest: 
+                     - target:
+                     - latest:
         """
 
         data = jnp.concatenate((latent, action), axis=-1)
@@ -84,6 +73,7 @@ class Critic:
             values_1 = self.network.apply(params["latest"]["one"], data)
             values_2 = self.network.apply(params["latest"]["two"], data)
         else:
-            raise NotImplementedError(f"Critic mode {mode} is not a valid mode. Choose 'target' or 'latest'")
+            raise NotImplementedError(
+                f"Critic mode {mode} is not a valid mode. Choose 'target' or 'latest'"
+            )
         return values_1, values_2
-    

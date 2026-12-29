@@ -2,28 +2,24 @@ import jax
 import jax.numpy as jnp
 import flax.linen as nn
 
-from typing import Any, Union, Tuple, Optional
-
 from jax import vmap
 from jax.random import PRNGKey, multivariate_normal
-from jax.tree_util import tree_map
+from rp_slac.utils import vmapping
 from jax.scipy.linalg import solve_triangular
+from typing import Any, Union, Optional
 from flax.core.frozen_dict import FrozenDict
-
-from tensorflow_probability.substrates.jax.distributions import MultivariateNormalFullCovariance as MVN
-
-from rp_slac.utils.vmapping import auto_vmap
-from rp_slac.utils.math import spd_inverse, inv_quad_form, inv_quad_form_symmetric, gaussian_kl_precision
-
 
 
 from typing import TYPE_CHECKING, Sequence
+
+from rp_slac.utils import math
+
 if TYPE_CHECKING:
     from rp_slac.recognition.distmaps import DistMap
 
 
 NetworkParams = Union[FrozenDict, dict[str, Any]]
-AllParams = Tuple['LGStationaryParam', *Tuple[NetworkParams, ...]]
+AllParams = dict[str, Any]
 
 
 class NatParam:
@@ -47,7 +43,7 @@ class NatParam:
     which allows the use of vmap and jit on functions with
     signature Array -> (subclass of NatParam).
     """
-    
+
     def __init__(self, dist_map: Optional["DistMap"] = None, **kwargs):
         self.dist_map = dist_map
         # TODO: implement this
@@ -60,9 +56,11 @@ class NatParam:
 
     def __sub__(self, other):
         return type(self)(self.dist_map, **{k: v - other.params[k] for k, v in self.params.items()})
-    
+
     def sum(self, axis):
-        return type(self)(self.dist_map, **{k: jnp.sum(v, axis=axis) for k, v in self.params.items()})
+        return type(self)(
+            self.dist_map, **{k: jnp.sum(v, axis=axis) for k, v in self.params.items()}
+        )
 
     @property
     def lognormalizer(self):
@@ -73,8 +71,8 @@ class NatParam:
         pass
 
     def kl(self, other):
-        return (self.expsuffstat_dot(self - other) - self.lognormalizer + other.lognormalizer)
-    
+        return self.expsuffstat_dot(self - other) - self.lognormalizer + other.lognormalizer
+
     def update(self, params):
         flattened_params = self.flatten(params)
         return self.dist_map(flattened_params)
@@ -95,15 +93,16 @@ class NatParam:
 
     def tree_flatten(self):
         leaves = list(self.params.values())
-        aux_data = (list(self.params.keys()), self.dist_map)
+        aux_data = (tuple(self.params.keys()), self.dist_map)
         return leaves, aux_data
-    
+
     @classmethod
     def tree_unflatten(cls, aux_data, leaves):
         param_keys, dist_map = aux_data
         return cls(dist_map, **dict(zip(param_keys, leaves)))
+
     #####
-    
+
 
 class DistParam:
     """
@@ -112,6 +111,7 @@ class DistParam:
     a method self.nat_param that returns the corresponding
     NatParam object.
     """
+
     def __init__(self, dist_map: Optional["DistMap"] = None, **kwargs):
         self.dist_map = dist_map
         self.params = kwargs
@@ -131,13 +131,14 @@ class DistParam:
 
     def tree_flatten(self):
         leaves = list(self.params.values())
-        aux_data = (list(self.params.keys()), self.dist_map)
+        aux_data = (tuple(self.params.keys()), self.dist_map)
         return leaves, aux_data
-    
+
     @classmethod
     def tree_unflatten(cls, aux_data, leaves):
         param_keys, dist_map = aux_data
         return cls(dist_map, **dict(zip(param_keys, leaves)))
+
     #####
 
 
@@ -150,6 +151,7 @@ class AllParam:
     with either the natural or distribution parameters, and
     automatically computes the other on initialization.
     """
+
     nat_param: NatParam
     dist_param: DistParam
 
@@ -177,34 +179,13 @@ class AllParam:
 
 class GaussianNatParam(NatParam):
     """
-    Gaussian natural parameters, given by ['p', 'pwm'] = [A*m, A],
+    Gaussian natural parameters, given by ['p', 'pwm'] = [A, A*m],
     where A is the precision matrix and m is the mean. The sufficient
     statistics are [-0.5*xx.T, x].
     """
+
     # p: Array
     # pwm: Array
-
-    # def kl(self, other):
-    #     """Gaussian KL using mean differences and relative Cholesky factors."""
-    #     return gaussian_kl_precision(
-    #         self.params['p'], self.params['pwm'], other.params['p'], other.params['pwm']
-    #     )
-
-    def kl(self, other):
-        """More numerically stable KL divergence function for Gaussians"""
-        q = self.dist_param
-        p = other.dist_param
-
-        delta = q.params["mean"] - p.params["mean"]
-        precision_p = other.params["p"]
-
-        trace = jnp.trace(precision_p @ q.params["cov"], axis1=-2, axis2=-1)
-        quadratic = jnp.einsum("...i,...ij,...j->...", delta, precision_p, delta)
-
-        logdet_q = jnp.linalg.slogdet(self.params["p"])[1]
-        logdet_p = jnp.linalg.slogdet(precision_p)[1]
-
-        return 0.5 * (trace + quadratic - self.latent_dim + logdet_q - logdet_p)
 
     def flatten(self, params):
         assert {'pwm', 'chol'} <= set(params)
@@ -215,57 +196,53 @@ class GaussianNatParam(NatParam):
         return self.params['pwm'].shape[-1]
 
     @property
-    @auto_vmap('pwm', 1)
+    @vmapping.auto_vmap('pwm', 1)
     def dist_param(self):
-        cov = spd_inverse(self.params['p'])
+        cov = math.spd_inverse(self.params['p'])
         mean = cov @ self.params['pwm']
         return GaussianDistParam(
-            dist_map=None,
-            mean=mean,
-            cov=cov
-        ) # set dist_map=None because it won't be necessary anymore
+            dist_map=None, mean=mean, cov=cov
+        )  # set dist_map=None because it won't be necessary anymore
 
     @property
     def lognormalizer(self):
-        quad, det = inv_quad_form_symmetric(self.params['p'], self.params['pwm'])
+        quad, det = math.inv_quad_form_symmetric(self.params['p'], self.params['pwm'])
         return 0.5 * (quad - det)
-    
+
+    def kl(self, other):
+        return math.gaussian_kl(self, other)
+
     def expsuffstat_dot(self, v):
-        term1 = inv_quad_form(self.params['p'], self.params['pwm'], v.params['pwm'])
+        term1 = math.inv_quad_form(self.params['p'], self.params['pwm'], v.params['pwm'])
         L = jnp.linalg.cholesky(self.params['p'])
-        first = solve_triangular(
-            L.T,
-            solve_triangular(L, v.params['p'], lower=True),
-            lower=False
-        )
+        first = solve_triangular(L.T, solve_triangular(L, v.params['p'], lower=True), lower=False)
         second = solve_triangular(
             L.T,
             solve_triangular(L, jnp.outer(self.params['pwm'], self.params['pwm']), lower=True),
-            lower=False
+            lower=False,
         )
         term2 = -0.5 * jnp.trace(first + second @ first)
         return term1 + term2
-    
+
 
 class GaussianDistParam(DistParam):
     """Contains parameters ['mean', 'cov']"""
+
     # mean: Array
     # cov: Array
 
     @property
-    @auto_vmap('mean', 1)
+    @vmapping.auto_vmap('mean', 1)
     def nat_param(self) -> GaussianNatParam:
-        p = spd_inverse(self.params['cov'])
+        p = math.spd_inverse(self.params['cov'])
         pwm = p @ self.params['mean']
-        return GaussianNatParam(
-            dist_map=None,
-            p=p,
-            pwm=pwm
-        )
-    
-    def sample(self, key: jax.Array, shape: Sequence[int]):
+        return GaussianNatParam(dist_map=None, p=p, pwm=pwm)
+
+    def sample(self, key: jax.Array, shape: Sequence[int] | None = None):
+        batch_shape = self.params["mean"].shape[:-1]
+        sample_shape = None if shape is None else tuple(shape) + batch_shape
         return jax.random.multivariate_normal(
-            key, self.params["mean"], self.params["cov"], shape
+            key, self.params["mean"], self.params["cov"], shape=sample_shape
         )
 
     def log_prob(self, x):
@@ -275,7 +252,7 @@ class GaussianDistParam(DistParam):
         """
         assert x.shape == self.params["mean"].shape
         if self.params["cov"].ndim == 2:
-            inv_quad_form, logdet = inv_quad_form_symmetric(
+            inv_quad_form, logdet = math.inv_quad_form_symmetric(
                 self.params["cov"], x - self.params["mean"]
             )
         elif self.params["cov"].ndim == 1:
@@ -284,129 +261,220 @@ class GaussianDistParam(DistParam):
         return -0.5 * (
             self.params["mean"].shape[-1] * jnp.log(2.0 * jnp.pi) + logdet + inv_quad_form
         )
-    
+
+
+class DiagGaussianNatParam(NatParam):
+    """
+    Gaussian natural parameters, given by ['p', 'pwm'] = [A, A*m],
+    where A is the diagonal precision vector and m is the mean.
+    The sufficient statistics are [-0.5*xx.T, x].
+    """
+
+    # p: Array
+    # pwm: Array
+
+    @property
+    def latent_dim(self):
+        return self.params['pwm'].shape[-1]
+
+    @property
+    @vmapping.auto_vmap('pwm', 1)
+    def dist_param(self):
+        precision = self.params["p"]
+        return DiagGaussianDistParam(
+            mean=self.params["pwm"] / precision,
+            cov=1.0 / precision,
+        )
+
+    @property
+    def lognormalizer(self):
+        precision = self.params["p"]
+        return 0.5 * jnp.sum(self.params["pwm"] ** 2 / precision - jnp.log(precision), axis=-1)
+
+    def expsuffstat_dot(self, other):
+        precision = self.params["p"]
+        mean = self.params["pwm"] / precision
+        return jnp.sum(
+            mean * other.params["pwm"] - 0.5 * (1.0 / precision + mean**2) * other.params["p"],
+            axis=-1,
+        )
+
+
+class DiagGaussianDistParam(DistParam):
+    """mean and cov both have shape (..., D), with D the event dimension."""
+
+    @property
+    @vmapping.auto_vmap('mean', 1)
+    def nat_param(self):
+        precision = 1.0 / self.params["cov"]
+        return DiagGaussianNatParam(p=precision, pwm=precision * self.params["mean"])
+
+    def log_prob(self, x):
+        mean, variance = self.params["mean"], self.params["cov"]
+        terms = jnp.log(2.0 * jnp.pi) + jnp.log(variance) + (x - mean) ** 2 / variance
+        return -0.5 * jnp.sum(terms, axis=-1)
+
+    def sample(self, key, shape=()):
+        shape = () if shape is None else shape
+        mean, variance = self.params["mean"], self.params["cov"]
+        noise = jax.random.normal(key, tuple(shape) + mean.shape, dtype=mean.dtype)
+        return mean + jnp.sqrt(variance) * noise
+
 
 @jax.tree_util.register_pytree_node_class
 class LGStationaryParam:
+    """Linear-Gaussian prior with optional action conditioning.
+
+    Initial distribution:
+        z[0] ~ N(m1, Q1)
+
+    Transitions:
+        z[t + 1] ~ N(A @ z[t] + b + B @ actions[t], Q)
+
+    The action term is omitted when action_conditioned=False.
+
+    stationary=True fixes m1=0 and Q1=I; otherwise they are learnable.
+    In both modes:
+        Q = Q1 - A @ Q1 @ A.T
+        b = (I - A) @ m1
+
+    These preserve the initial marginal under zero actions, provided Q is
+    positive definite. Nonzero actions generally change the marginal mean.
     """
-    Class containing parameters defining a stationary
-    linear-Gaussian chain. Contains m1,Q1,A,b,Q, where
-    p(z_1) = N(m1,Q1) and p(z_t+1|z_t) = N(Az_t+b,Q).
 
-    TODO: currently fixed p(z_1)=N(0,I) and sets
-    Q=I-AA.T to enforce stationarity and stability.
-
-    TODO: add init function
-    """
-    # A: Array
-    # b: Array
-
-    # TODO: if p(z_1) is invariant dist, don't do the recursion, just copy p(z_1) T times
-
-    def __init__(self, stationary: bool, **kwargs):
-        self.params = kwargs
+    def __init__(
+            self,
+            stationary: bool,
+            action_conditioned: bool = False,
+            **kwargs,
+        ):
+        self.params = dict(kwargs)
         self.stationary = stationary
-        dim = kwargs['A'].shape[0]
+        self.action_conditioned = action_conditioned
 
-        # when initialized at stationary distribution, WLOG assume m1=0, Q1=I
+        A = self.params["A"]
+        if A.ndim not in (1, 2):
+            raise ValueError("A must be a vector or a square matrix.")
+
+        dim = A.shape[0]
+        if A.ndim == 2 and A.shape != (dim, dim):
+            raise ValueError("A must be square.")
+
         if stationary:
             self.params.update(
-                {
-                    'm1': jnp.zeros(dim),
-                    'Q1': jnp.eye(dim)
-                }
+                m1=jnp.zeros(dim, dtype=A.dtype),
+                Q1=jnp.eye(dim, dtype=A.dtype),
             )
-            self.opt_param = {'A': self.params['A'], 'B': self.params['B']}
-
+            self.opt_param = {"A": A}
         else:
             self.opt_param = {
-                'm1': self.params['m1'],
-                'Q1': self.params['Q1'],
-                'A': self.params['A'],
-                'B': self.params['B']
+                "m1": self.params["m1"],
+                "Q1": self.params["Q1"],
+                "A": A,
             }
-            
-        # if A is given as a vector, reshape it to a diagonal matrix
-        if kwargs['A'].ndim == 1:
-            self.params.update({'A': jnp.diag(kwargs['A'])})
 
-        # enforce stability
+        # Keep the optimisable vector representation, but use a matrix
+        # for moment calculations.
+        if A.ndim == 1:
+            self.params["A"] = jnp.diag(A)
+
+        if action_conditioned:
+            if "B" not in self.params:
+                raise ValueError("Action conditioning requires an action mixing matrix B.")
+
+            B = self.params["B"]
+            if B.ndim == 1:
+                if B.shape != (dim,):
+                    raise ValueError("A diagonal B must have shape (latent_dim,).")
+                self.params["B"] = jnp.diag(B)
+            elif B.ndim != 2 or B.shape[0] != dim:
+                raise ValueError("B must have shape (latent_dim, action_dim).")
+
+            self.opt_param["B"] = B
+
+        A = self.params["A"]
+        Q1 = self.params["Q1"]
+        m1 = self.params["m1"]
+
+        # Derive invariant dynamics; this does not itself enforce Q > 0.
         self.params.update(
-            {
-                'Q': self.params['Q1'] - self.params['A'] @ self.params['Q1'] @ self.params['A'].T,
-                'b': (jnp.eye(dim) - self.params['A']) @ self.params['m1']
-            }
+            Q=Q1 - A @ Q1 @ A.T,
+            b=(jnp.eye(dim, dtype=A.dtype) - A) @ m1,
         )
 
     @property
     def latent_dim(self):
-        return self.params['A'].shape[0]
-    
+        return self.params["A"].shape[0]
+
     def update(self, params):
         """Update an arbitrary number of parameters."""
-        new_params = {**self.params, **params} # jax-compatible update
-        # TODO: when not stationary, turn Q1 param into covariance
-        if new_params['A'].ndim == 1:
-            new_params['A'] = nn.sigmoid(params['A'])
-        return LGStationaryParam(stationary=self.stationary, **new_params)
-    
-    def to_chain(self, actions, m1=None):
+        new_params = {**self.params, **params}
+
+        # Preserve the existing convention: vector A updates are logits.
+        if new_params["A"].ndim == 1:
+            new_params["A"] = nn.sigmoid(new_params["A"])
+
+        return LGStationaryParam(
+            stationary=self.stationary,
+            action_conditioned=self.action_conditioned,
+            **new_params,
+        )
+
+    def to_chain(self, num_timesteps, actions=None):
+        """Return prior chain moments.
+
+        actions[t] drives z[t] -> z[t + 1], with shape
+        (num_timesteps - 1, action_dim).
         """
-        Construct p(z_1:T | a_1:T-1) as an LGChainDistParam.
+        if num_timesteps < 1:
+            raise ValueError("At least one timestep is required.")
 
-        Parameters
-        ----------
-        actions:
-            Unbatched action sequence with shape (T - 1, action_dim).
+        if self.stationary and not self.action_conditioned:
+            means = jnp.tile(self.params['m1'][None], (num_timesteps, 1))
+            covs = jnp.tile(self.params['Q1'][None], (num_timesteps, 1, 1))
+            cross_covs = self.params['A'] @ covs[:-1]  # Cov(z_t+1,z_t) = A @ Sigma_t
 
-        Returns
-        -------
-        LGChainDistParam with:
-            means:       (T, latent_dim)
-            covs:        (T, latent_dim, latent_dim)
-            cross_covs:  (T - 1, latent_dim, latent_dim)
-        """
-        if actions.ndim == 1:
-            actions = actions[:, None]
+        else:
+            bs = jnp.tile(self.params['b'][None], (num_timesteps - 1, 1))
 
-        num_timesteps = actions.shape[0] + 1
+            if self.action_conditioned:
+                B = self.params["B"]
+                bs = bs + actions @ B.T
 
-        m1 = self.params["m1"] if m1 is None else m1
-        Q1 = self.params["Q1"]
-        A = self.params["A"]
-        B = self.params["B"]
-        b = self.params["b"]
-        Q = self.params["Q"]
+            As = jnp.tile(self.params['A'][None], (num_timesteps, 1, 1))
+            bs = jnp.concatenate([self.params["m1"][None], bs], axis=0)
+            Qs = jnp.concatenate(
+                [
+                    self.params['Q1'][None],
+                    jnp.tile(self.params['Q'][None], (num_timesteps - 1, 1, 1)),
+                ]
+            )
 
-        As = jnp.tile(A[None], (num_timesteps, 1, 1))
-        Qs = jnp.concatenate([Q1[None], jnp.tile(Q[None], (num_timesteps-1, 1, 1))])
+            @vmap
+            def recursion(elem1, elem2):
+                A1, b1, Q1 = elem1
+                A2, b2, Q2 = elem2
+                return A2 @ A1, A2 @ b1 + b2, A2 @ Q1 @ A2.T + Q2
 
-        # c_t = B a_t + b for p(z_{t+1} | z_t, a_t)
-        Cs = actions @ B.T + b
-        bs = jnp.concatenate([m1[None], Cs])
+            _, means, covs = jax.lax.associative_scan(recursion, (As, bs, Qs))
+            cross_covs = As[1:] @ covs[:-1]
 
-        @vmap
-        def recursion(elem1, elem2):
-            A1, b1, Q1 = elem1
-            A2, b2, Q2 = elem2
-            return A2 @ A1, A2 @ b1 + b2, A2 @ Q1 @ A2.T + Q2
-
-        init_elems = (As, bs, Qs)
-        _, means, covs = jax.lax.associative_scan(recursion, init_elems)
-        cross_covs = As[1:] @ covs[:-1] # Cov(z_t+1,z_t) = A_t+1 @ Sigma_t
-        
         return LGChainDistParam(means=means, covs=covs, cross_covs=cross_covs)
 
     def tree_flatten(self):
         leaves = list(self.params.values())
-        aux_data = (list(self.params.keys()), self.stationary)
+        aux_data = (tuple(self.params.keys()), self.stationary, self.action_conditioned)
         return leaves, aux_data
-    
+
     @classmethod
     def tree_unflatten(cls, aux_data, leaves):
-        param_keys, stationary = aux_data
-        return cls(stationary=stationary, **dict(zip(param_keys, leaves)))
-    
+        param_keys, stationary, action_conditioned = aux_data
+        return cls(
+            stationary=stationary,
+            action_conditioned=action_conditioned,
+            **dict(zip(param_keys, leaves)),
+        )
+
 
 class LGChainDistParam(DistParam):
     """
@@ -419,68 +487,67 @@ class LGChainDistParam(DistParam):
     Contains methods to compute KL divergences between chains and
     compute a corresponding AllParam object.
     """
+
     # means: Array
     # covs: Array
     # cross_covs: Array
 
     def kl(self, other):
         """Compute KL(self||other)"""
+
         def kl_t(muq, mup, Sq, Sp):
-            return MVN(muq, Sq).kl_divergence(MVN(mup, Sp))
-        
-        def kl_tt(
-                muqt, muqtt,
-                mupt, muptt,
-                Sqt, Sqtt,
-                Spt, Sptt,
-                Sqx, Spx
-            ):
+            q = GaussianDistParam(mean=muq, cov=Sq).nat_param
+            p = GaussianDistParam(mean=mup, cov=Sp).nat_param
+            return q.kl(p)
+
+        if self.params['means'].shape[0] == 1:
+            return kl_t(
+                self.params['means'][0],
+                other.params['means'][0],
+                self.params['covs'][0],
+                other.params['covs'][0],
+            )
+
+        def kl_tt(muqt, muqtt, mupt, muptt, Sqt, Sqtt, Spt, Sptt, Sqx, Spx):
 
             muq = jnp.concatenate((muqt, muqtt))
             mup = jnp.concatenate((mupt, muptt))
-            Sq = jnp.block(
-                [[Sqt, Sqx.T],
-                 [Sqx,  Sqtt]]
-            )
-            Sp = jnp.block(
-                [[Spt, Spx.T],
-                 [Spx, Sptt]]
-            )
+            Sq = jnp.block([[Sqt, Sqx.T], [Sqx, Sqtt]])
+            Sp = jnp.block([[Spt, Spx.T], [Spx, Sptt]])
             return kl_t(muq, mup, Sq, Sp)
-        
+
         marginal = vmap(kl_t)(
             self.params['means'][1:-1],
             other.params['means'][1:-1],
             self.params['covs'][1:-1],
-            other.params['covs'][1:-1]
+            other.params['covs'][1:-1],
         )
         pairwise = vmap(kl_tt)(
-            self.params['means'][:-1], self.params['means'][1:],
-            other.params['means'][:-1], other.params['means'][1:],
-            self.params['covs'][:-1], self.params['covs'][1:],
-            other.params['covs'][:-1], other.params['covs'][1:],
-            self.params['cross_covs'], other.params['cross_covs']
+            self.params['means'][:-1],
+            self.params['means'][1:],
+            other.params['means'][:-1],
+            other.params['means'][1:],
+            self.params['covs'][:-1],
+            self.params['covs'][1:],
+            other.params['covs'][:-1],
+            other.params['covs'][1:],
+            self.params['cross_covs'],
+            other.params['cross_covs'],
         )
 
         return jnp.sum(pairwise) - jnp.sum(marginal)
-    
+
     @property
     def all_param(self):
         dist_param = GaussianDistParam(
-            dist_map=None,
-            mean=self.params['means'],
-            cov=self.params['covs']
+            dist_map=None, mean=self.params['means'], cov=self.params['covs']
         )
         return AllParam(dist_param)
-    
+
     @property
     def mean_field(self):
-        """Strip of all cross-covariances"""
+        """Return Gaussian node marginals, omitting cross-time covariances."""
         return GaussianDistParam(mean=self.params["means"], cov=self.params["covs"])
-
-    # def sample(self, key: PRNGKey):
-    #     """ Sample series from means and covs """
-    #     return multivariate_normal(key, mean=self.params["means"], cov=self.params["covs"])
 
     def sample(self, key: PRNGKey):
         """Sample a joint trajectory using backward conditional sampling."""
@@ -500,12 +567,12 @@ class LGChainDistParam(DistParam):
                 key, mean, next_mean, cov, next_cov, cross_cov = inputs
 
                 # cross_cov = Cov(z_{t+1}, z_t)
-                gain = jnp.linalg.solve(next_cov + 1e-6 * I, cross_cov).T
+                gain = jnp.linalg.solve(next_cov + 1e-12 * I, cross_cov).T
 
                 conditional_mean = mean + gain @ (z_next - next_mean)
                 conditional_cov = cov - gain @ cross_cov
                 conditional_cov = 0.5 * (conditional_cov + conditional_cov.T)
-                conditional_cov += 1e-6 * I
+                conditional_cov += 1e-12 * I
 
                 z = multivariate_normal(key, mean=conditional_mean, cov=conditional_cov)
                 return z, z
@@ -530,77 +597,3 @@ class LGChainDistParam(DistParam):
         B = means.shape[0]
         keys = jax.random.split(key, B)
         return vmap(sample_trajectory)(keys, means, covs, cross_covs)
-
-
-class LGFilterDistParam(DistParam):
-    """A causal Gaussian path with Kalman-filter marginals.
-
-    Parameters are 'mean', 'cov', 'conditional_weights', 'conditional_covs'.
-    The first two hold m_t, P_t from Dynamax filtering. The last two specify
-    the forward coupling
-
-        z_0 ~ N(m_0, P_0),
-        z_t | z_{t-1} ~ N(m_t + F_t (z_{t-1} - m_{t-1}), V_t).
-
-    utils.kalman constructs F_t, V_t using a stochastic Kalman update, so
-    F_t P_{t-1} F_t.T + V_t = P_t. This selects a Gaussian joint with the
-    desired filtering marginals; those marginals alone do not define a joint.
-    It is a causal surrogate path, not the full-data smoothing posterior or
-    the product of locally normalised p(z_t | z_{t-1}) f_t(z_t) kernels.
-
-    Shapes are (..., T, D), (..., T, D, D), and (..., T-1, D, D) for both
-    conditional arrays. No chain KL calculation is provided.
-    """
-
-    # mean: Array
-    # cov: Array
-    # conditional_weights: Array
-    # conditional_covs: Array
-
-    @property
-    def mean_field(self):
-        return GaussianDistParam(mean=self.params['mean'], cov=self.params['cov'])
-
-    @property
-    def cross_covs(self):
-        """Cov(z_{t+1}, z_t) under this particular forward coupling."""
-        return self.params['conditional_weights'] @ self.params['cov'][..., :-1, :, :]
-
-    def sample(self, key: jax.Array, *args, **kwargs):
-        """Sample one joint trajectory per batch member, proceeding forward."""
-
-        means = self.params['mean']
-        covs = self.params['cov']
-        weights = self.params['conditional_weights']
-        noise_covs = self.params['conditional_covs']
-
-        def sample_trajectory(key, means, covs, weights, noise_covs):
-
-            keys = vmap(lambda t: jax.random.fold_in(key, t))(jnp.arange(means.shape[0]))
-            initial = multivariate_normal(keys[0], means[0], covs[0])
-
-            def step(previous, inputs):
-                subkey, mean, previous_mean, weight, noise_cov = inputs
-                conditional_mean = mean + weight @ (previous - previous_mean)
-                state = multivariate_normal(subkey, conditional_mean, noise_cov)
-                return state, state
-
-            inputs = (keys[1:], means[1:], means[:-1], weights, noise_covs)
-            _, states = jax.lax.scan(step, initial, inputs)
-            return jnp.concatenate((initial[None], states), axis=0)
-
-        if means.ndim == 2:
-            return sample_trajectory(key, means, covs, weights, noise_covs)
-
-        times, dim = means.shape[-2:]
-        flat_means = means.reshape((-1, times, dim))
-        flat_covs = covs.reshape((-1, times, dim, dim))
-
-        # Specify the flattened batch explicitly, since T-1 can be zero.
-        batch = flat_means.shape[0]
-        flat_weights = weights.reshape((batch, times - 1, dim, dim))
-        flat_noise = noise_covs.reshape((batch, times - 1, dim, dim))
-
-        keys = vmap(lambda b: jax.random.fold_in(key, b))(jnp.arange(batch))
-        samples = vmap(sample_trajectory)(keys, flat_means, flat_covs, flat_weights, flat_noise)
-        return samples.reshape(means.shape)

@@ -36,43 +36,44 @@ class JAXEnvironment(ABC):
         states = vmap(self.initial_state)(jr.split(state_key, num_samples))
         observations = vmap(self.observe)(jr.split(observation_key, num_samples), states)
         example_action, _ = self.random_action(jr.fold_in(key, 0), observations[0])
-        past_actions = jnp.zeros((num_samples, self.actor_history - 1, example_action.shape[-1]), dtype=example_action.dtype)
+        past_actions = jnp.zeros(
+            (num_samples, self.actor_history - 1, example_action.shape[-1]),
+            dtype=example_action.dtype,
+        )
         observations = self._initial_actor_observations(observations)
         return JAXCarry(state=states, observations=observations, actions=past_actions)
 
-    def collect_step(
-            self,
-            key: PRNGKey,
-            carry: JAXCarry,
-            actions: Array,
-        ) -> tuple[JAXCarry, Array, Array, Array]:
-        """Advance every environment by exactly one transition."""
-        num_samples = actions.shape[0]
-        if carry.observations.shape[0] != num_samples:
-            raise ValueError("The action and environment batches must have the same size.")
+    def collect_transition(self, key, carry, actions):
+        """Return final observations separately from reset history.
 
-        model_key, reset_key, observation_key = jr.split(key, 3)
-        next_states, rewards = vmap(self.model)(jr.split(model_key, num_samples), carry.state, actions)
-
-        # reset state if terminated
-        episode_ends = vmap(self.is_terminal_state)(next_states)
-        reset_states = vmap(self.initial_state)(jr.split(reset_key, num_samples))
-        next_states = tree_map(
-            lambda reset, stepped: self._select(episode_ends, reset, stepped),
-            reset_states,
-            next_states,
+        discounts are zero only for termination; episode_ends also includes
+        truncation. Replay uses the latter to prevent crossing resets.
+        """
+        batch = actions.shape[0]
+        model_key, reset_key, obs_key, reset_obs_key = jr.split(key, 4)
+        stepped, rewards = vmap(self.model)(jr.split(model_key, batch), carry.state, actions)
+        terminals = vmap(self.is_terminal_state)(stepped)
+        truncated = vmap(self.is_truncated_state)(stepped)
+        ends = terminals | truncated
+        final_obs = vmap(self.observe)(jr.split(obs_key, batch), stepped)
+        reset_states = vmap(self.initial_state)(jr.split(reset_key, batch))
+        states = tree_map(
+            lambda reset, state: self._select(ends, reset, state), reset_states, stepped
         )
-        next_observations = vmap(self.observe)(jr.split(observation_key, num_samples), next_states)
+        reset_obs = vmap(self.observe)(jr.split(reset_obs_key, batch), reset_states)
+        current_obs = self._select(ends, reset_obs, final_obs)
+        rolled = self._append_actor_observation(carry.observations, current_obs)
+        history = self._select(ends, self._initial_actor_observations(current_obs), rolled)
+        past_actions = self._append_actor_action(carry.actions, actions, ends)
+        next_carry = JAXCarry(states, history, past_actions)
+        return next_carry, final_obs, rewards, 1.0 - terminals.astype(jnp.float32), ends
 
-        # roll action history window
-        rolled_observations = self._append_actor_observation(carry.observations, next_observations)
-        reset_observations = self._initial_actor_observations(next_observations)
-        observation_history = self._select(episode_ends, reset_observations, rolled_observations)
+    def collect_step(self, key, carry, actions):
+        carry, observations, rewards, discounts, ends = self.collect_transition(key, carry, actions)
+        return carry, observations, rewards, 1.0 - ends.astype(jnp.float32)
 
-        flags = 1.0 - episode_ends.astype(jnp.float32)
-        action_history = self._append_actor_action(carry.actions, actions, episode_ends)
-        next_carry = JAXCarry(state=next_states, observations=observation_history, actions=action_history)
-        return next_carry, next_observations, rewards, flags
+    def is_truncated_state(self, state):
+        return jnp.asarray(False)
 
     def actor_observation(self, carry: JAXCarry) -> Array:
         """Concatenate oldest-to-newest observations along the feature axis."""
@@ -223,68 +224,81 @@ class MuJoCoSimulationEnvironment(ABC):
             state=state,
             frames=self._initial_actor_frames(observation),
             episode_steps=jnp.zeros((num_samples,), dtype=jnp.int32),
-            actions=jnp.zeros((num_samples, self.actor_history - 1, lower.shape[-1]), dtype=lower.dtype),
+            actions=jnp.zeros(
+                (num_samples, self.actor_history - 1, lower.shape[-1]), dtype=lower.dtype
+            ),
         )
 
-    def _step(self, state, action: Array):
+    def _step(self, state, action: Array, elapsed):
         """Apply one agent action, including action repetition."""
 
-        def repeat_step(carry, _):
+        def repeat_step(carry, offset):
             state, terminated = carry
+            skip = terminated | (elapsed + offset >= self.episode_length)
             stepped_state = self.env.step(state, action)
 
             reward = jnp.where(
-                terminated,
+                skip,
                 jnp.asarray(0.0, dtype=stepped_state.reward.dtype),
                 stepped_state.reward,
             )
-            state = self._select_state(terminated, state, stepped_state)
-            terminated = jnp.logical_or(terminated, stepped_state.done.astype(bool))
+            state = self._select_state(skip, state, stepped_state)
+            terminated = terminated | (~skip & stepped_state.done.astype(bool))
             return (state, terminated), reward
 
         R = self.action_repeat
         carry_0 = (state, jnp.asarray(False))
-        (next_state, terminal), rewards = lax.scan(repeat_step, carry_0, None, length=R)
+        (next_state, terminal), rewards = lax.scan(repeat_step, carry_0, jnp.arange(R))
         return next_state, rewards.sum(), terminal
 
-    def collect_step(
-            self,
-            key: PRNGKey,
-            carry: MuJoCoCarry,
-            actions: Array,
-        ) -> tuple[MuJoCoCarry, Array, Array, Array]:
-        """Advance the fixed-size MJX batch by exactly one agent action."""
-        next_state, rewards, terminals = vmap(self._step)(carry.state, actions)
+    def collect_transition(self, key, carry, actions):
+
+        next_state, rewards, terminals = vmap(self._step)(carry.state, actions, carry.episode_steps)
+        next_state, final_observation = self._observe(next_state)
 
         episode_steps = carry.episode_steps + self.action_repeat
         timeouts = episode_steps >= self.episode_length
-        episode_ends = jnp.logical_or(terminals, timeouts)
-
+        ends = terminals | timeouts
         reset_state = self.initial_state(key, self.num_buffers)
-        next_state = vmap(self._select_state)(episode_ends, reset_state, next_state)
-        next_state, next_observation = self._observe(next_state)
 
-        rolled_frames = self._append_actor_frame(carry.frames, next_observation)
-        reset_frames = self._initial_actor_frames(next_observation)
-        next_frames = self._select(episode_ends, reset_frames, rolled_frames)
+        next_state = vmap(self._select_state)(ends, reset_state, next_state)
+        next_state, current_observation = self._observe(next_state)
 
-        episode_steps = jnp.where(episode_ends, 0, episode_steps)
-        flags = 1.0 - episode_ends.astype(jnp.float32)
+        rolled = self._append_actor_frame(carry.frames, current_observation)
+        frames = self._select(ends, self._initial_actor_frames(current_observation), rolled)
 
-        action_history = self._append_actor_action(carry.actions, actions, episode_ends)
-        next_carry = MuJoCoCarry(state=next_state, frames=next_frames, episode_steps=episode_steps, actions=action_history)
-        return next_carry, next_observation, rewards, flags
+        action_history = self._append_actor_action(carry.actions, actions, ends)
+        next_carry = MuJoCoCarry(
+            next_state, frames, jnp.where(ends, 0, episode_steps), action_history
+        )
+        return next_carry, final_observation, rewards, 1.0 - terminals.astype(jnp.float32), ends
+
+    def collect_step(self, key, carry, actions):
+        carry, observations, rewards, discounts, ends = self.collect_transition(key, carry, actions)
+        return carry, observations, rewards, 1.0 - ends.astype(jnp.float32)
 
     @classmethod
     def _select_state(cls, condition: Array, true_state, false_state):
         """Select complete Playground states, including MJX-Warp data."""
         data = false_state.data.where(condition, true_state.data)
-        obs = tree_map(lambda true, false: cls._select(condition, true, false), true_state.obs, false_state.obs)
+        obs = tree_map(
+            lambda true, false: cls._select(condition, true, false), true_state.obs, false_state.obs
+        )
         reward = cls._select(condition, true_state.reward, false_state.reward)
         done = cls._select(condition, true_state.done, false_state.done)
-        metrics = tree_map(lambda true, false: cls._select(condition, true, false), true_state.metrics, false_state.metrics)
-        info = tree_map(lambda true, false: cls._select(condition, true, false), true_state.info, false_state.info)
-        return false_state.replace(data=data, obs=obs, reward=reward, done=done, metrics=metrics, info=info)
+        metrics = tree_map(
+            lambda true, false: cls._select(condition, true, false),
+            true_state.metrics,
+            false_state.metrics,
+        )
+        info = tree_map(
+            lambda true, false: cls._select(condition, true, false),
+            true_state.info,
+            false_state.info,
+        )
+        return false_state.replace(
+            data=data, obs=obs, reward=reward, done=done, metrics=metrics, info=info
+        )
 
     @staticmethod
     def _select(condition: Array, true_value: Array, false_value: Array) -> Array:
@@ -307,10 +321,8 @@ class MuJoCoSimulationEnvironment(ABC):
         action = bias + scale * jnp.tanh(raw_action)
 
         # Gaussian density and stable tanh/affine change-of-variables terms.
-        log_base = -0.5 * (raw_action / 2.0)**2 - jnp.log(2.0) - 0.5 * jnp.log(2.0 * jnp.pi)
-        log_det_tanh = 2.0 * (
-            jnp.log(2.0) - raw_action - jnp.logaddexp(0.0, -2.0 * raw_action)
-        )
+        log_base = -0.5 * (raw_action / 2.0) ** 2 - jnp.log(2.0) - 0.5 * jnp.log(2.0 * jnp.pi)
+        log_det_tanh = 2.0 * (jnp.log(2.0) - raw_action - jnp.logaddexp(0.0, -2.0 * raw_action))
         log_prob = jnp.sum(log_base - log_det_tanh - jnp.log(scale))
         return action, log_prob
 
@@ -355,5 +367,3 @@ class MuJoCoSimulationEnvironment(ABC):
         num_buffers, history, height, width, channels = frames.shape
         frames = jnp.transpose(frames, (0, 2, 3, 1, 4))
         return frames.reshape(num_buffers, height, width, history * channels)
-
-    

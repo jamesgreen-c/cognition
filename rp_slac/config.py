@@ -45,65 +45,76 @@ class OptimConfig:
 
 @dataclass
 class Config:
-    # replay sampling
-    model_batch_size: int = 32           # B windows from each replay buffer for model updates
-    sac_batch_size: int = 256            # B windows from each replay buffer for SAC updates 
-    sequence_length: int = 50      # tau transitions; observations have tau + 1
-    num_buffers: int = 1           # N independent chronological buffers
+    # replay: T transitions, T+1 observations per window
+    model_batch_size: int = 32
+    sac_batch_size: int = 256
+    sequence_length: int = 8
+    num_buffers: int = 1
+    initial_steps: int = 2500
+    capacity: int = 100000
 
-    # training
-    num_pretrain: int = 1000
-    num_iter: int = 1000
+    # optimisation schedule: one model and SAC update per collected step
+    num_pretrain: int = 50000
+    num_iter: int = 497500
+    actor_history: int = 8
+    latent_history: int = 4
+    latent_mode: str = 'mean'
+    conditioning_variance: float = 0.05
 
-    initial_steps: int = 500
-    capacity: int = 2500
-    actor_history: int = 1
-
-    # control
+    # SLAC control: stopped shared image features and preceding actions
     gamma: float = 0.99
-    target_update_rate: float = 0.01
-    actor_state: str = "observation"
-    stop_actor_gradient: bool = True
-
+    target_update_rate: float = 0.005
+    actor_state: str = 'observation'
+    critic_memory: bool = False
+    reward_memory: bool = False
     initial_log_alpha: float = 0.0
     target_entropy: float | None = None
 
-    # model
+    # RPM models default to no generative terms. Baselines enable rewards.
+    reward_weight: float = 0.0
     beta_schedule: LearningRate = lambda i: 1.0
-    stabilise_A: Optional[str] = "scale"
+    stabilise_A: Optional[str] = 'scale'
     em: bool = False
-
-    # execution
-    seed: int = 0
+    seed: int = 1234
     jit: bool = True
 
-    prior: OptimConfig = field(default_factory=lambda: OptimConfig(
-        optimizer=optax.adam,
-        lr=1e-3,
-        max_grad_norm=10.0,
-    ))
+    prior: OptimConfig = field(default_factory=lambda: OptimConfig(lr=5e-5))
+    recognition: OptimConfig = field(default_factory=lambda: OptimConfig(lr=5e-5))
+    generation: OptimConfig = field(default_factory=lambda: OptimConfig(lr=1e-3))
+    actor: OptimConfig = field(default_factory=lambda: OptimConfig(lr=3e-4))
+    critic: OptimConfig = field(default_factory=lambda: OptimConfig(lr=3e-4))
+    alpha: OptimConfig = field(default_factory=lambda: OptimConfig(lr=3e-4))
 
-    recognition: OptimConfig = field(default_factory=lambda: OptimConfig(
-        optimizer=optax.adam,
-        lr=1e-3,
-        max_grad_norm=10.0,
-    ))
-
-    actor: OptimConfig = field(default_factory=lambda: OptimConfig(
-        optimizer=optax.adam,
-        lr=1e-3,
-        max_grad_norm=10.0,
-    ))
-
-    critic: OptimConfig = field(default_factory=lambda: OptimConfig(
-        optimizer=optax.adam,
-        lr=1e-3,
-        max_grad_norm=10.0,
-    ))
-
-    alpha: OptimConfig = field(default_factory=lambda: OptimConfig(
-        optimizer=optax.adam,
-        lr=3e-4,
-        max_grad_norm=None,
-    ))
-
+    def __post_init__(self):
+        positive = (
+            'model_batch_size',
+            'sac_batch_size',
+            'sequence_length',
+            'num_buffers',
+            'initial_steps',
+            'capacity',
+            'actor_history',
+            'latent_history',
+        )
+        if any(getattr(self, name) < 1 for name in positive):
+            raise ValueError('Batch sizes, history lengths and replay sizes must be positive.')
+        if self.model_batch_size > self.sac_batch_size:
+            raise ValueError('model_batch_size cannot exceed sac_batch_size.')
+        if self.sequence_length < max(self.actor_history, self.latent_history):
+            raise ValueError('T must be at least actor_history and latent_history.')
+        if not self.sequence_length <= self.initial_steps <= self.capacity:
+            raise ValueError('Require T <= initial_steps <= capacity.')
+        if self.num_pretrain < 0 or self.num_iter < 0:
+            raise ValueError('Training iteration counts cannot be negative.')
+        if self.actor_state not in ('observation', 'latent'):
+            raise ValueError('actor_state must be observation or latent.')
+        if self.latent_mode not in ('mean', 'independent', 'conditioned', 'sample'):
+            raise ValueError('Unknown latent_mode.')
+        if not 0 < self.conditioning_variance < 1:
+            raise ValueError('conditioning_variance must lie between zero and one.')
+        if not 0 <= self.gamma <= 1 or not 0 < self.target_update_rate <= 1:
+            raise ValueError('Invalid discount or target update rate.')
+        if self.reward_weight < 0:
+            raise ValueError('reward_weight cannot be negative.')
+        if self.reward_memory and not (0 < self.reward_weight < float('inf')):
+            raise ValueError('reward_memory requires positive finite reward_weight.')
